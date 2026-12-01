@@ -1,0 +1,1 @@
+UPD 2026-12-01_08:57:10 80246 FHEM/98_ZendureCtl.pm
