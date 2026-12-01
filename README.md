@@ -33,8 +33,8 @@ Nulleinspeisung über einen **Shelly Pro 3EM**, dazu Wintermodus, Akkuschutz, He
 ### Per FHEM-Update (empfohlen)
 
 ```
-update add https://raw.githubusercontent.com/<DEIN-USER>/<DEIN-REPO>/main/controls_zendurectl.txt
-update all https://raw.githubusercontent.com/<DEIN-USER>/<DEIN-REPO>/main/controls_zendurectl.txt
+update add https://raw.githubusercontent.com/hh-pirat/fhem-zendurectl/main/controls_zendurectl.txt
+update all https://raw.githubusercontent.com/hh-pirat/fhem-zendurectl/main/controls_zendurectl.txt
 shutdown restart
 ```
 
