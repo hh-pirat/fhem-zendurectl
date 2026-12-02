@@ -1,5 +1,5 @@
 ##############################################
-# $Id: 98_ZendureCtl.pm 1.7 2026-12-01 $
+# $Id: 98_ZendureCtl.pm 1.9 2026-12-02 $
 #
 # FHEM-Modul: Regelung fuer Zendure SolarFlow 2400 Pro (lokales MQTT)
 #
@@ -49,8 +49,8 @@ sub ZendureCtl_Initialize {
   $hash->{AttrFn}  = "ZendureCtl_Attr";
   $hash->{AttrList} =
       "disable:0,1 interval targetGridW gain gainFast gainFastW settleSec followW valueStaleSec hystW maxOutW maxInW maxInterval "
-    . "reserveSoc socFullOn socFullOff meterStaleSec offlineSec staleSafeW protectCharge:0,1 protectHyst minSocWinterMonths minSocWinter minSocSummer cmdMinSoc calibPause:0,1 calibTopSoc calibIdleW calibIdleSec watchCalibH watchHeatH watchLowSocH fullChargeMonths fullChargeDays fullChargeHour fullChargeW fullChargeMaxH acHeat:0,1 acHeatW acHeatPvW calibAcW "
-    . "acStartW acStopW acDelay acBufferW acModeCharge acModeDischarge "
+    . "reserveSoc socFullOn socFullOff meterStaleSec offlineSec staleSafeW protectCharge:0,1 protectHyst acResendSec minSocWinterMonths minSocWinter minSocSummer cmdMinSoc calibPause:0,1 calibTopSoc calibIdleW calibIdleSec watchCalibH watchHeatH watchLowSocH fullChargeMonths fullChargeDays fullChargeHour fullChargeW fullChargeMaxH acHeat:0,1 acHeatW acHeatPvW calibAcW "
+    . "acStartW acStopW acDelay acBufferW acModeCharge acModeDischarge gridChargeSoc gridChargeMaxH "
     . "cmdOut cmdIn cmdAcMode initCmds httpHost httpInterval faultMinLevel notifyCmd notifyLimitInterval "
     . "notifyEvents:multiple-strict,alarm,mode,control,ac,protect,full,heat,limit "
     . join(" ", map { "rd$_" } sort keys %ZendureCtl_RD) . " "
@@ -95,7 +95,7 @@ sub ZendureCtl_Undef {
 sub ZendureCtl_Attr {
   my ($cmd, $name, $attrName, $val) = @_;
   if ($cmd eq 'set' && $attrName =~
-      /^(interval|targetGridW|gain|gainFast|gainFastW|settleSec|followW|valueStaleSec|hystW|maxOutW|maxInW|maxInterval|reserveSoc|socFullOn|socFullOff|meterStaleSec|offlineSec|staleSafeW|acStartW|acStopW|acDelay|acBufferW|notifyLimitInterval|httpInterval|faultMinLevel|acHeatW|acHeatPvW|calibAcW|calibTopSoc|calibIdleW|calibIdleSec|protectHyst|minSocWinter|minSocSummer|watchCalibH|watchHeatH|watchLowSocH|fullChargeDays|fullChargeHour|fullChargeW|fullChargeMaxH)$/) {
+      /^(interval|targetGridW|gain|gainFast|gainFastW|settleSec|followW|valueStaleSec|hystW|maxOutW|maxInW|maxInterval|reserveSoc|socFullOn|socFullOff|meterStaleSec|offlineSec|staleSafeW|acStartW|acStopW|acDelay|acBufferW|notifyLimitInterval|httpInterval|faultMinLevel|acHeatW|acHeatPvW|calibAcW|calibTopSoc|calibIdleW|calibIdleSec|protectHyst|acResendSec|minSocWinter|minSocSummer|watchCalibH|watchHeatH|watchLowSocH|fullChargeDays|fullChargeHour|fullChargeW|fullChargeMaxH|gridChargeSoc|gridChargeMaxH)$/) {
     return "$attrName: Wert muss eine Zahl sein" if $val !~ /^-?\d+(\.\d+)?$/;
   }
   if ($cmd eq 'set' && $attrName eq 'minSocWinterMonths') {
@@ -120,7 +120,7 @@ sub ZendureCtl_Set {
   my $maxOut = AttrVal($name, 'maxOutW', 2400);
   my $list = "mode:Manuell,Nulleinspeisung,Laden_Fokus manualW:slider,0,10,$maxOut "
            . "acCharge:on,off control:on,off run:noArg "
-           . "gridReverse:0,1,2 gridOffMode:Normal,Sparmodus,Aus";
+           . "gridReverse:0,1,2 gridOffMode:Normal,Sparmodus,Aus acTest:slider,100,50,1000 gridCharge";
   return "Unknown argument ?, choose one of $list" if !defined $cmd;
   my $v = $a[0];
 
@@ -153,10 +153,49 @@ sub ZendureCtl_Set {
     $hash->{helper}{sent} = {};
     $hash->{helper}{sentT} = {};
     my $old = ReadingsVal($name, 'control', 'off');
+    if ($v eq 'off' && $hash->{helper}{gc}) {
+      # ohne Regelung kein Netzladen: beenden, damit es nicht spaeter ueberraschend weiterlaeuft
+      delete $hash->{helper}{gc};
+      readingsSingleUpdate($hash, 'gridCharge', 'off', 1);
+      ZendureCtl_Notify($hash, 'ac', "Netzladen beendet: Regelung wurde ausgeschaltet");
+    }
     readingsSingleUpdate($hash, 'control', $v, 1);
     ZendureCtl_Notify($hash, 'control', "Regelung: $old -> $v "
       . ($v eq 'on' ? "(Befehle werden an den Zendure gesendet)" : "(Testlauf, es wird nichts gesendet)"))
       if $old ne $v;
+    ZendureCtl_Kick($hash);
+  }
+  elsif ($cmd eq 'acTest') {
+    $v = 300 if !defined $v || $v eq '';
+    return "acTest: Watt (100-2400) erwartet" if $v !~ /^\d+$/ || $v < 50 || $v > 2400;
+    return "acTest: nur mit control on moeglich" if ReadingsVal($name, 'control', 'off') ne 'on';
+    $hash->{helper}{acTest} = { until => time + 120, w => int($v), max => 0 };
+    ZendureCtl_Notify($hash, 'mode', "AC-Test gestartet: 2 Minuten Laden aus dem Netz mit $v W");
+    ZendureCtl_Kick($hash);
+  }
+  elsif ($cmd eq 'gridCharge') {
+    return "gridCharge: <Watt> [Ziel-SoC] oder off" if !defined $v || $v eq '';
+    if ($v eq 'off') {
+      if ($hash->{helper}{gc}) {
+        delete $hash->{helper}{gc};
+        ZendureCtl_Notify($hash, 'ac', "Netzladen beendet: manuell ausgeschaltet");
+      }
+      readingsSingleUpdate($hash, 'gridCharge', 'off', 1);
+      ZendureCtl_Kick($hash);
+      return undef;
+    }
+    return "gridCharge: Watt (50-2400) oder off erwartet" if $v !~ /^\d+$/ || $v < 50 || $v > 2400;
+    my $soc = $a[1];
+    return "gridCharge: Ziel-SoC 1-100 erwartet" if defined $soc && ($soc !~ /^\d+$/ || $soc < 1 || $soc > 100);
+    return "gridCharge: nur mit control on moeglich" if ReadingsVal($name, 'control', 'off') ne 'on';
+    my $maxIn = AttrVal($name, 'maxInW', 2400);
+    $v = $maxIn if $v > $maxIn;
+    $soc //= AttrVal($name, 'gridChargeSoc', 100);
+    my $maxH = AttrVal($name, 'gridChargeMaxH', 8);
+    $hash->{helper}{gc} = { w => int($v), soc => int($soc), start => time, seen => 0 };
+    readingsSingleUpdate($hash, 'gridCharge', int($v), 1);
+    ZendureCtl_Notify($hash, 'ac', sprintf("Netzladen gestartet: %d W bis SoC %d %%%s", $v, $soc,
+      $maxH > 0 ? ", hoechstens $maxH Stunden" : ""));
     ZendureCtl_Kick($hash);
   }
   elsif ($cmd eq 'run') {
@@ -324,6 +363,78 @@ sub ZendureCtl_State {
   return;
 }
 
+# AC-Richtung setzen. Mit httpHost: Ein- und Ausstieg als EIN gemeinsamer
+# HTTP-Befehl (smartMode, acMode, outputLimit, inputLimit). Einzelne Befehle
+# nimmt der Zendure fuer einen Moduswechsel nicht an. Innerhalb des
+# Input-Modus wird nur noch inputLimit nachgefuehrt.
+# Ohne httpHost: wie frueher einzeln per MQTT.
+# $wantIn: 1 = aus dem Netz laden mit $inW, 0 = normale Abgabe mit $outW
+sub ZendureCtl_AcSet {
+  my ($hash, $wantIn, $inW, $outW, $rdh, $hyst, $maxInt) = @_;
+  my $name = $hash->{NAME};
+  my $z    = $hash->{ZDEV};
+  my $h    = $hash->{helper};
+  my $now  = time;
+  my $A = sub { AttrVal($name, $_[0], $_[1]) };
+  my $curMode = ReadingsVal($z, $rdh->{AcMode}, '');
+  my $isIn = (ZendureCtl_Norm($curMode) =~ /input/ || $curMode eq '1') ? 1 : 0;
+  my $acIn = ZendureCtl_Num($z, $rdh->{AcIn}) // 0;
+  my $control = ReadingsVal($name, 'control', 'off') eq 'on';
+  my $http = $A->('httpHost', '') ne '' && $h->{sn};
+
+  if ($http) {
+    my $resend = ($now - ($h->{acSetT} // 0)) >= $A->('acResendSec', 60);
+    # hoechstens 3 Versuche pro Richtung, damit smartMode (Flash) nicht dauernd geschrieben wird
+    my $dir = $wantIn ? 'in' : 'out';
+    if (($h->{acTryDir} // '') ne $dir) { $h->{acTryDir} = $dir; $h->{acTries} = 0; }
+    $resend = 0 if ($h->{acTries} // 0) >= 3;
+    if ($wantIn) {
+      # Einstieg: nicht im Input-Modus, oder im Modus aber es kommt nichts (Befehl nicht angekommen)
+      if (!$isIn || ($acIn <= 20 && $resend && ($h->{acSetMode} // '') eq 'in')) {
+        return 0 if (($h->{acSetMode} // '') eq 'in' || ($h->{acTries} // 0) >= 3) && !$resend;
+        return 1 if !$control;
+        my $e = ZendureCtl_HttpWriteMulti($hash,
+          { smartMode => 1, acMode => 1, outputLimit => 0, inputLimit => int($inW) });
+        if ($e) { Log3 $name, 2, "$name: AC-Einstieg nicht gesendet: $e"; return 0; }
+        Log3 $name, 3, "$name: AC-Einstieg (HTTP): inputLimit ".int($inW);
+        $h->{acSetT} = $now; $h->{acSetMode} = 'in'; $h->{acTries}++;
+        ZendureCtl_Notify($hash, 'ac', "Zendure reagiert nicht auf AC-Laden (3 Versuche) - acMode/inputLimit pruefen")
+          if $h->{acTries} == 3;
+        $h->{sent}{in} = int($inW); $h->{sentT}{in} = $now;
+        $h->{sent}{out} = 0; $h->{sentT}{out} = $now;
+        return 1;
+      }
+      $h->{acSetMode} = 'in';
+      return ZendureCtl_Push($hash, 'in', $A->('cmdIn', 'inputLimit'), int($inW), $hyst, $maxInt,
+                             ZendureCtl_Num($z, $rdh->{InLimit}));
+    }
+    # Ausstieg: im Input-Modus oder es wird noch aus dem Netz geladen
+    if ($isIn || $acIn > 20) {
+      return 0 if (($h->{acSetMode} // '') eq 'out' || ($h->{acTries} // 0) >= 3) && !$resend;
+      return 1 if !$control;
+      my $e = ZendureCtl_HttpWriteMulti($hash,
+        { smartMode => 1, acMode => 2, outputLimit => int($outW), inputLimit => 0 });
+      if ($e) { Log3 $name, 2, "$name: AC-Ausstieg nicht gesendet: $e"; return 0; }
+      Log3 $name, 3, "$name: AC-Ausstieg (HTTP): outputLimit ".int($outW);
+      $h->{acSetT} = $now; $h->{acSetMode} = 'out'; $h->{acTries}++;
+      $h->{sent}{in} = 0; $h->{sentT}{in} = $now;
+      $h->{sent}{out} = int($outW); $h->{sentT}{out} = $now;
+      return 1;
+    }
+    $h->{acSetMode} = 'out';
+    return 0;
+  }
+
+  # Fallback ohne httpHost: einzeln per MQTT
+  my $want = $wantIn ? $A->('acModeCharge', 'Input_mode') : $A->('acModeDischarge', 'Output_mode');
+  my $n = 0;
+  $n += ZendureCtl_Push($hash, 'acMode', $A->('cmdAcMode', 'acMode'), $want, 0, 15, $curMode)
+    if ZendureCtl_Norm($curMode) ne ZendureCtl_Norm($want);
+  $n += ZendureCtl_Push($hash, 'in', $A->('cmdIn', 'inputLimit'), $wantIn ? int($inW) : 0,
+                        $wantIn ? $hyst : 0, $maxInt, ZendureCtl_Num($z, $rdh->{InLimit}));
+  return $n;
+}
+
 # ---------- HTTP-Schnittstelle des Zendure (zusaetzliche Werte, Einstellungen) ----------
 
 # Einmaliger HTTP-Abruf (wird vom Haupt-Tick nach httpInterval aufgerufen)
@@ -371,7 +482,7 @@ sub ZendureCtl_HttpReport {
     dev_offGridState => 'offGridState', dev_acCouplingState => 'acCouplingState',
     dev_dryNodeState => 'dryNodeState', dev_phaseSwitch => 'phaseSwitch',
     dev_heatState => 'heatState', dev_packState => 'packState', dev_packNum => 'packNum',
-    dev_bypass => 'pass',
+    dev_bypass => 'pass', dev_acMode => 'acMode',
   );
   readingsBeginUpdate($hash);
   foreach my $r (sort keys %map) {
@@ -419,13 +530,24 @@ sub ZendureCtl_HttpReport {
 
 sub ZendureCtl_HttpWrite {
   my ($hash, $prop, $val) = @_;
+  return ZendureCtl_HttpWriteMulti($hash, { $prop => $val });
+}
+
+# Schreibt mehrere Properties in EINEM Befehl (zenSDK /properties/write).
+# Der Zendure nimmt einen Wechsel des AC-Modus nur zusammen mit den passenden
+# Limits an (z.B. smartMode, acMode, outputLimit, inputLimit gemeinsam).
+sub ZendureCtl_HttpWriteMulti {
+  my ($hash, $props) = @_;
   my $name = $hash->{NAME};
   my $host = AttrVal($name, 'httpHost', '');
   return "httpHost ist nicht gesetzt: attr $name httpHost <IP des Zendure>" if $host eq '';
   my $sn = $hash->{helper}{sn};
   return "Seriennummer noch unbekannt: erst muss ein HTTP-Report gelesen sein (set $name run, ca. 10 s warten)"
     if !$sn;
-  my $json = JSON::PP::encode_json({ sn => $sn, properties => { $prop => $val + 0 } });
+  my %p = map { $_ => $props->{$_} + 0 } keys %$props;
+  my $prop = join(',', map { "$_=$p{$_}" } sort keys %p);
+  my $val  = '';
+  my $json = JSON::PP::encode_json({ sn => $sn, properties => \%p });
   HttpUtils_NonblockingGet({
     url      => "http://$host/properties/write",
     timeout  => 8,
@@ -591,7 +713,12 @@ sub ZendureCtl_Run {
   # danach Entladen freigeben (Nulleinspeisung ohne SoC-Grenzen)
   if ($calib && !$h->{calibTop}) {
     my $chg = ZendureCtl_Num($z, $rd{Charge}) // 0;
-    if (defined $soc && $soc >= $A->('calibTopSoc', 100) && $chg <= $A->('calibIdleW', 10)) {
+    if (ReadingsNum($name, 'dev_socLimit', -1) == 1 && ReadingsAge($name, 'dev_socLimit', 99999) < 120
+        && defined $soc && $soc >= 95) {
+      $h->{calibIdleSince} = $now - $A->('calibIdleSec', 300);   # Firmware meldet voll: sofort freigeben
+    }
+    if ((defined $soc && $soc >= $A->('calibTopSoc', 100) && $chg <= $A->('calibIdleW', 10))
+        || ($h->{calibIdleSince} && ReadingsNum($name, 'dev_socLimit', -1) == 1)) {
       $h->{calibIdleSince} //= $now;
       if ($now - $h->{calibIdleSince} >= $A->('calibIdleSec', 300)) {
         $h->{calibTop} = 1;
@@ -771,15 +898,8 @@ sub ZendureCtl_Run {
   # --- Kalibrierung aus dem Netz (nur mit calibAcW > 0) ---
   if ($calibChg && $calibAcW > 0) {
     if (ReadingsVal($name, 'control', 'off') eq 'on') {
-      # Input mode + Input-Limit, Ruecksetzen nach Ende ueber acTouched
-      my $want = $A->('acModeCharge', 'Input_mode');
-      my $curMode = ReadingsVal($z, $rd{AcMode}, undef);
-      ZendureCtl_Push($hash, 'acMode', $A->('cmdAcMode', 'acMode'), $want, 0, 15, $curMode)
-        if !defined $curMode || ZendureCtl_Norm($curMode) ne ZendureCtl_Norm($want);
-      ZendureCtl_Push($hash, 'out', $A->('cmdOut', 'outputLimit'), 0, $hyst, $maxInt,
-                      ZendureCtl_Num($z, $rd{OutLimit}));
-      ZendureCtl_Push($hash, 'in', $A->('cmdIn', 'inputLimit'), int($calibAcW), $hyst, $maxInt,
-                      ZendureCtl_Num($z, $rd{InLimit}));
+      # Input mode + Input-Limit (gemeinsamer Befehl), Ruecksetzen nach Ende ueber acTouched
+      ZendureCtl_AcSet($hash, 1, $calibAcW, 0, \%rd, $hyst, $maxInt);
       $h->{acTouched} = 1;
     }
     readingsBeginUpdate($hash);
@@ -858,6 +978,11 @@ sub ZendureCtl_Run {
     if ($calib) {
       $end = "Kalibrierung des Zendure hat begonnen";
     }
+    elsif (ReadingsNum($name, 'dev_socLimit', -1) == 1
+           && $now - ReadingsAge($name, 'dev_socLimit', 99999) > $h->{fcStart}
+           && $now - $h->{fcStart} > 120) {
+      $end = "fertig, Firmware meldet Akku voll (socLimit 1)";
+    }
     elsif (defined $soc && $soc >= 100 && $chg <= $A->('calibIdleW', 10)) {
       $h->{fcIdleSince} //= $now;
       $end = "fertig, Akku voll (100 %)" if $now - $h->{fcIdleSince} >= $A->('calibIdleSec', 300);
@@ -881,6 +1006,62 @@ sub ZendureCtl_Run {
     $soll = 0;
     $why .= ' (Winter-Volladen)';
     $reason = 'full_charge';
+  }
+
+  # --- Netzladen (set gridCharge): aus dem Netz laden bis Ziel-SoC, off oder Hoechstdauer ---
+  if (!$h->{gc} && ReadingsVal($name, 'gridCharge', 'off') ne 'off') {
+    # z.B. nach FHEM-Neustart: Netzladen ist nicht mehr aktiv, Zendure sicher zurueckstellen
+    readingsSingleUpdate($hash, 'gridCharge', 'off', 1);
+    $h->{acTouched} = 1;
+  }
+  if (my $gc = $h->{gc}) {
+    my $acInNow = ZendureCtl_Num($z, $rd{AcIn}) // 0;
+    $gc->{seen} = 1 if $acInNow > 20;
+    my $tgt = $gc->{soc};
+    my $socSet = ZendureCtl_Num($z, $rd{SocSet});
+    $tgt = $socSet if defined $socSet && $socSet > 0 && $socSet < $tgt;   # Geraet laedt nicht hoeher
+    my $maxH = $A->('gridChargeMaxH', 8);
+    my $end;
+    if ($calib) {
+      $end = "abgebrochen: Kalibrierung des Zendure hat begonnen";
+    }
+    elsif (defined $soc && $soc >= $tgt) {
+      $end = sprintf("fertig: Ziel-SoC %d %% erreicht", $tgt);
+    }
+    elsif (!$gc->{seen} && $now - $gc->{start} >= 900) {
+      $end = "abgebrochen: Zendure nimmt keinen Strom aus dem Netz an (nach 15 Min. gridInputPower 0 W)";
+    }
+    elsif ($maxH > 0 && $now - $gc->{start} >= $maxH * 3600) {
+      $end = sprintf("abgebrochen: Hoechstdauer %d Stunden erreicht (SoC %s %%)",
+        $maxH, defined $soc ? int($soc) : '?');
+    }
+    if ($end) {
+      delete $h->{gc};
+      readingsSingleUpdate($hash, 'gridCharge', 'off', 1);
+      ZendureCtl_Notify($hash, 'ac', "Netzladen $end");
+    }
+    else {
+      $gc->{w} = $maxIn if $gc->{w} > $maxIn;
+      $soll = 0;
+      $why .= " (Netzladen $gc->{w} W bis $tgt %)";
+      $reason = 'grid_charge';
+    }
+  }
+
+  # --- AC-Test: kurz aus dem Netz laden, um das AC-Laden zu pruefen ---
+  if (my $t = $h->{acTest}) {
+    my $acInNow = ZendureCtl_Num($z, $rd{AcIn}) // 0;
+    $t->{max} = $acInNow if $acInNow > ($t->{max} // 0);
+    if ($now >= $t->{until} || $calib) {
+      delete $h->{acTest};
+      ZendureCtl_Notify($hash, 'mode', sprintf("AC-Test beendet: hoechste Netzladeleistung %d W (Vorgabe %d W) - %s",
+        $t->{max} // 0, $t->{w}, ($t->{max} // 0) > 20 ? "AC-Laden funktioniert" : "Zendure hat KEINEN Netzstrom angenommen"));
+    }
+    else {
+      $soll = 0;
+      $why .= ' (AC-Test)';
+      $reason = 'ac_test';
+    }
   }
 
   # --- Befehle senden ---
@@ -932,48 +1113,38 @@ sub ZendureCtl_Run {
   }
 
   my $curOut = ZendureCtl_Num($z, $rd{OutLimit});
-  $sent += ZendureCtl_Push($hash, 'out', $A->('cmdOut', 'outputLimit'),
+  my $gc = $h->{gc};
+  $sent += ($h->{acTest} || $gc || $h->{fc} || $h->{acHeat}) && $A->('httpHost', '') ne '' ? 0 : ZendureCtl_Push($hash, 'out', $A->('cmdOut', 'outputLimit'),
                            int($soll), $hyst, $maxInt, $curOut);
 
-  $h->{acTouched} = 1 if $control && ($ac->{state} eq 'charging' || $h->{acHeat} || $h->{fc});
+  my $acTest = $h->{acTest};
+  $h->{acTouched} = 1 if $control && ($ac->{state} eq 'charging' || $h->{acHeat} || $h->{fc} || $acTest || $gc);
 
-  if (!$acManage && ($h->{acHeat} || $h->{fc})) {
-    # AC-Heizen / Winter-Volladen ohne AC-Ueberschussladen: Input mode mit Input-Limit
-    my $inW = $h->{fc} ? $fcW : $A->('acHeatW', 100);
-    my $want = $A->('acModeCharge', 'Input_mode');
-    my $curMode = ReadingsVal($z, $rd{AcMode}, undef);
-    if (!defined $curMode || ZendureCtl_Norm($curMode) ne ZendureCtl_Norm($want)) {
-      $sent += ZendureCtl_Push($hash, 'acMode', $A->('cmdAcMode', 'acMode'),
-                               $want, 0, 15, $curMode);
-    }
-    my $curIn = ZendureCtl_Num($z, $rd{InLimit});
-    $sent += ZendureCtl_Push($hash, 'in', $A->('cmdIn', 'inputLimit'),
-                             int($inW), $hyst, $maxInt, $curIn);
+  if (!$acManage && ($h->{acHeat} || $h->{fc} || $acTest || $gc)) {
+    # AC-Test / Netzladen / Winter-Volladen / AC-Heizen ohne AC-Ueberschussladen
+    my $inW = $acTest ? $acTest->{w} : $gc ? $gc->{w} : $h->{fc} ? $fcW : $A->('acHeatW', 100);
+    $sent += ZendureCtl_AcSet($hash, 1, $inW, 0, \%rd, $hyst, $maxInt);
   }
   elsif (!$acManage && $h->{acTouched}) {
-    # acCharge wurde ausgeschaltet: Zendure sicher aus dem AC-Lademodus holen
-    my $r1 = ZendureCtl_Push($hash, 'acMode', $A->('cmdAcMode', 'acMode'),
-                             $A->('acModeDischarge', 'Output_mode'), 0, 0, undef);
-    my $r2 = ZendureCtl_Push($hash, 'in', $A->('cmdIn', 'inputLimit'),
-                             0, 0, 0, undef);
-    $sent += $r1 + $r2;
-    $h->{acTouched} = 0 if $control && $r1 && $r2;
+    # AC-Laden vorbei: Zendure sicher zurueck in den Ausgabe-Modus
+    $sent += ZendureCtl_AcSet($hash, 0, 0, int($soll), \%rd, $hyst, $maxInt);
+    my $curMode = ReadingsVal($z, $rd{AcMode}, '');
+    $h->{acTouched} = 0 if $control && (($h->{acTryDir} // '') eq 'out' && ($h->{acTries} // 0) >= 3
+      && $now - ($h->{acSetT} // 0) >= $A->('acResendSec', 60));
+    $h->{acTouched} = 0 if $control
+      && ZendureCtl_Norm($curMode) !~ /input/ && $curMode ne '1'
+      && (ZendureCtl_Num($z, $rd{AcIn}) // 0) <= 20
+      && (ZendureCtl_Num($z, $rd{InLimit}) // 0) == 0;
   }
 
   if ($acManage) {
-    my $wantMode = ($ac->{state} eq 'charging' || $h->{acHeat} || $h->{fc})
-      ? $A->('acModeCharge', 'Input_mode') : $A->('acModeDischarge', 'Output_mode');
-    my $curMode = ReadingsVal($z, $rd{AcMode}, undef);
-    if (!defined $curMode || ZendureCtl_Norm($curMode) ne ZendureCtl_Norm($wantMode)) {
-      $sent += ZendureCtl_Push($hash, 'acMode', $A->('cmdAcMode', 'acMode'),
-                               $wantMode, 0, 15, $curMode);
-    }
+    my $wantIn = ($ac->{state} eq 'charging' || $h->{acHeat} || $h->{fc} || $acTest || $gc) ? 1 : 0;
     my $inVal = defined $inTarget ? int($inTarget) : 0;
     $inVal = int($A->('acHeatW', 100)) if $h->{acHeat} && $inVal < $A->('acHeatW', 100);
     $inVal = int($fcW) if $h->{fc} && $inVal < $fcW;
-    my $curIn = ZendureCtl_Num($z, $rd{InLimit});
-    $sent += ZendureCtl_Push($hash, 'in', $A->('cmdIn', 'inputLimit'),
-                             $inVal, $hyst, $maxInt, $curIn);
+    $inVal = int($gc->{w}) if $gc;
+    $inVal = int($acTest->{w}) if $acTest;
+    $sent += ZendureCtl_AcSet($hash, $wantIn, $inVal, int($soll), \%rd, $hyst, $maxInt);
   }
 
   # --- Readings ---
@@ -984,7 +1155,8 @@ sub ZendureCtl_Run {
   readingsBulkUpdate($hash, $_, $kwh{$_}) for keys %kwh;
   readingsBulkUpdate($hash, 'sollW', int($soll));
   readingsBulkUpdate($hash, 'gridW', defined $g ? $g : 'n/a');
-  readingsBulkUpdate($hash, 'acState', $ac->{state});
+  my $acSt = $acTest ? 'test' : $gc ? 'gridcharge' : $h->{fc} ? 'fullcharge' : $h->{acHeat} ? 'heat' : $ac->{state};
+  readingsBulkUpdate($hash, 'acState', $acSt);
   readingsBulkUpdate($hash, 'protect', $h->{protect});
   readingsBulkUpdate($hash, 'full', $h->{full});
   readingsBulkUpdate($hash, 'calibration', $calib);
@@ -1026,6 +1198,10 @@ Example: <code>define Zendure_Regler ZendureCtl MQTT2_Zendure MQTT2_ShellyPro3EM
 <li>acCharge on|off<br>Enables or disables automatic AC surplus charging. When switched off the Zendure is returned to normal mode and the input limit set to 0.</li>
 <a id="ZendureCtl-set-control"></a>
 <li>control on|off<br>off = dry run: the module calculates but sends nothing. on = commands are sent. Default off.</li>
+<a id="ZendureCtl-set-acTest"></a>
+<li>acTest &lt;Watt&gt;<br>Test of grid charging: charges for 2 minutes from the grid with the given power (default 300 W), then switches back. The result (highest grid input) is reported. Requires control on.</li>
+<a id="ZendureCtl-set-gridCharge"></a>
+<li>gridCharge &lt;Watt&gt; [&lt;target SoC&gt;] | off<br>Charges the battery from the grid with the given power (50-2400 W, capped at maxInW), output limit 0. Ends automatically when the target SoC is reached (second parameter, otherwise attribute gridChargeSoc, default 100; never above the device socSet), after gridChargeMaxH hours, after 15 minutes without any grid input, when a device calibration starts, with <code>gridCharge off</code> or with <code>control off</code>. Afterwards the device is switched back to Output mode with input limit 0. Requires control on. Not persistent: after a FHEM restart grid charging is off. Example: <code>set Zendure_Regler gridCharge 800 80</code></li>
 <a id="ZendureCtl-set-run"></a>
 <li>run<br>Runs one control cycle immediately.</li>
 <a id="ZendureCtl-set-gridReverse"></a>
@@ -1040,12 +1216,13 @@ Example: <code>define Zendure_Regler ZendureCtl MQTT2_Zendure MQTT2_ShellyPro3EM
 <li>sollW: calculated output limit setpoint in W</li>
 <li>lastSentW: last output limit sent in W</li>
 <li>gridW: last grid value read from the Shelly</li>
-<li>acState: idle or charging</li>
+<li>acState: idle, charging (AC surplus charging), test (acTest running), gridcharge (gridCharge running), fullcharge (winter full charge), heat (AC heating)</li>
+<li>gridCharge: off or the input power in W while gridCharge is running</li>
 <li>protect / full: 1 while battery protection / full state is active</li>
 <li>calibration: 1 while the device runs its SoC calibration (see calibPause)</li>
 <li>acHeat: 1 while the module lets the device heat from the grid (see attribute acHeat)</li>
 <li>fullCharge: 1 while the winter full charge runs; lastFull: when the SoC last reached 100 %</li>
-<li>reason: why the setpoint has its current value: full_charge, zero_export, battery_full, protect_low_soc, ac_charge, ac_heat, calib_charge, calib_discharge, meter_stale, manual, charge_focus</li>
+<li>reason: why the setpoint has its current value: full_charge, zero_export, battery_full, protect_low_soc, ac_charge, ac_test, grid_charge, ac_heat, calib_charge, calib_discharge, meter_stale, manual, charge_focus</li>
 <li>lastEvent: last reported event</li>
 <li>alarm_offline / alarm_meter / alarm_fault / alarm_warn: 1 while the respective alarm is active (alarm_warn: is_error or faultLevel below faultMinLevel, e.g. low temperature protection)</li>
 <li>kwhPv, kwhPv1-kwhPv4, kwhCharge, kwhDischarge, kwhOut, kwhAcIn: accumulated energy in kWh (monotonic)</li>
@@ -1091,7 +1268,7 @@ Example: <code>define Zendure_Regler ZendureCtl MQTT2_Zendure MQTT2_ShellyPro3EM
 <a id="ZendureCtl-attr-calibIdleSec"></a>
 <li>calibIdleSec &lt;Sekunden&gt;<br>How long the battery must be full and no longer charging before discharging is released. Default 300.</li>
 <a id="ZendureCtl-attr-fullChargeMonths"></a>
-<li>fullChargeMonths &lt;Monate&gt;<br>Winter full charge: in these months (comma separated, default 11,12,1,2; empty = off) the battery is charged from the grid to 100 % once the last 100 % is older than fullChargeDays. Starts at fullChargeHour with input limit fullChargeW (output 0). Ends when the battery is full and no longer charging (calibIdleW/calibIdleSec), when a device calibration starts, after fullChargeMaxH hours, or after 15 minutes without any grid input (device does not accept AC charging). At most one attempt per day.</li>
+<li>fullChargeMonths &lt;Monate&gt;<br>Winter full charge: in these months (comma separated, default 11,12,1,2; empty = off) the battery is charged from the grid to 100 % once the last 100 % is older than fullChargeDays. Starts at fullChargeHour with input limit fullChargeW (output 0). Ends when the firmware reports the battery full (socLimit 1) or it is full and no longer charging (calibIdleW/calibIdleSec), when a device calibration starts, after fullChargeMaxH hours, or after 15 minutes without any grid input (device does not accept AC charging). At most one attempt per day.</li>
 <a id="ZendureCtl-attr-fullChargeDays"></a>
 <li>fullChargeDays &lt;Tage&gt;<br>Minimum days since the last 100 %. Default 14.</li>
 <a id="ZendureCtl-attr-fullChargeHour"></a>
@@ -1100,6 +1277,10 @@ Example: <code>define Zendure_Regler ZendureCtl MQTT2_Zendure MQTT2_ShellyPro3EM
 <li>fullChargeW &lt;Watt&gt;<br>Input limit for the full charge. Default 800.</li>
 <a id="ZendureCtl-attr-fullChargeMaxH"></a>
 <li>fullChargeMaxH &lt;Stunden&gt;<br>Maximum duration, then the full charge is aborted. Default 8.</li>
+<a id="ZendureCtl-attr-gridChargeSoc"></a>
+<li>gridChargeSoc &lt;Prozent&gt;<br>Default target SoC for set gridCharge if no target is given. Default 100.</li>
+<a id="ZendureCtl-attr-gridChargeMaxH"></a>
+<li>gridChargeMaxH &lt;Stunden&gt;<br>Maximum duration of set gridCharge, then it is aborted (safety if it is never switched off). 0 = no limit. Default 8.</li>
 <a id="ZendureCtl-attr-watchCalibH"></a>
 <li>watchCalibH / watchHeatH / watchLowSocH &lt;Stunden&gt;<br>Watchdog: raises an alarm (readings alarm_watch_calib / alarm_watch_heat / alarm_watch_lowSoc) if the SoC calibration, battery heating or low SoC (protection active) lasts longer than this. It only notifies, it does not intervene. 0 = off. Defaults 48 / 24 / 24.</li>
 <a id="ZendureCtl-attr-calibAcW"></a>
@@ -1112,6 +1293,8 @@ Example: <code>define Zendure_Regler ZendureCtl MQTT2_Zendure MQTT2_ShellyPro3EM
 <li>acHeatPvW &lt;Watt&gt;<br>Below this PV power AC heating starts; it ends again at acHeatPvW + 50 W. Default 50.</li>
 <a id="ZendureCtl-attr-minSocWinterMonths"></a>
 <li>minSocWinterMonths &lt;Monate&gt; / minSocWinter / minSocSummer &lt;Prozent&gt;<br>Seasonal minSoc of the device. In the months of minSocWinterMonths (comma separated, e.g. 11,12,1,2; empty = off, default) the device minSoc is set to minSocWinter (default 50), in all other months to minSocSummer (default 10). Sent with the set command cmdMinSoc (default minSoc) of the MQTT2_DEVICE, only with control on and not during calibration. Changes are reported (event mode). The allowed range depends on the setList of the MQTT2_DEVICE.</li>
+<a id="ZendureCtl-attr-acResendSec"></a>
+<li>acResendSec &lt;Sekunden&gt;<br>With httpHost, switching to grid charging and back is sent as one combined HTTP command (smartMode, acMode, outputLimit, inputLimit) - the device does not accept the mode change from separate commands. If the device does not follow, the command is repeated after this many seconds. Default 60.</li>
 <a id="ZendureCtl-attr-protectHyst"></a>
 <li>protectHyst &lt;Prozent&gt;<br>Battery protection ends this many percentage points above reserveSoc/minSoc. Default 3. Smaller values end the protection earlier (e.g. 1 when the device recharges to minSoc itself).</li>
 <a id="ZendureCtl-attr-socFullOn"></a>
@@ -1224,6 +1407,10 @@ Beispiel: <code>define Zendure_Regler ZendureCtl MQTT2_Zendure MQTT2_ShellyPro3E
 <li>acCharge on|off<br>Schaltet das automatische AC-&Uuml;berschussladen ein oder aus. Beim Ausschalten wird der Zendure wieder in den Normalmodus gesetzt und das Input-Limit auf 0.</li>
 <a id="ZendureCtl-set-control"></a>
 <li>control on|off<br>off = Testlauf: Das Modul rechnet und zeigt den Sollwert, sendet aber nichts. on = Befehle werden an den Zendure gesendet. Default off.</li>
+<a id="ZendureCtl-set-acTest"></a>
+<li>acTest &lt;Watt&gt;<br>Test des AC-Ladens: L&auml;dt 2 Minuten mit der angegebenen Leistung (Default 300 W) aus dem Netz und schaltet dann zur&uuml;ck. Das Ergebnis (h&ouml;chste Netzladeleistung) wird gemeldet. Nur mit control on.</li>
+<a id="ZendureCtl-set-gridCharge"></a>
+<li>gridCharge &lt;Watt&gt; [&lt;Ziel-SoC&gt;] | off<br>L&auml;dt den Akku mit der angegebenen Leistung aus dem Netz (50-2400 W, begrenzt durch maxInW), Output-Limit 0. Endet automatisch, wenn der Ziel-SoC erreicht ist (zweiter Parameter, sonst Attribut gridChargeSoc, Default 100; nie h&ouml;her als socSet des Ger&auml;ts), nach gridChargeMaxH Stunden, nach 15 Minuten ohne Netzbezug, wenn eine Kalibrierung des Ger&auml;ts beginnt, mit <code>gridCharge off</code> oder mit <code>control off</code>. Danach wird wieder auf Output mode mit Input-Limit 0 gestellt. Nur mit control on. Nicht dauerhaft: nach einem FHEM-Neustart ist das Netzladen aus. Start und Ende werden gemeldet (Event ac). Beispiel: <code>set Zendure_Regler gridCharge 800 80</code></li>
 <a id="ZendureCtl-set-run"></a>
 <li>run<br>F&uuml;hrt sofort einen Regelzyklus aus.</li>
 <a id="ZendureCtl-set-gridReverse"></a>
@@ -1238,12 +1425,13 @@ Beispiel: <code>define Zendure_Regler ZendureCtl MQTT2_Zendure MQTT2_ShellyPro3E
 <li>sollW: berechneter Sollwert des Output-Limits in W</li>
 <li>lastSentW: zuletzt gesendetes Output-Limit in W</li>
 <li>gridW: zuletzt gelesener Netzwert vom Shelly</li>
-<li>acState: idle oder charging (AC-Laden)</li>
+<li>acState: idle, charging (AC-&Uuml;berschussladen), test (acTest l&auml;uft), gridcharge (gridCharge l&auml;uft), fullcharge (Winter-Volladen), heat (AC-Heizen)</li>
+<li>gridCharge: off oder die Ladeleistung in W, solange gridCharge l&auml;uft</li>
 <li>protect / full: 1 wenn Akku-Schutz bzw. "Akku voll" aktiv ist</li>
 <li>calibration: 1 solange das Ger&auml;t seine SoC-Kalibrierung macht (siehe calibPause)</li>
 <li>acHeat: 1 solange das Modul den Zendure aus dem Netz heizen l&auml;sst (siehe Attribut acHeat)</li>
 <li>fullCharge: 1 w&auml;hrend das Winter-Volladen l&auml;uft; lastFull: wann der SoC zuletzt 100 % erreicht hat</li>
-<li>reason: Grund f&uuml;r den aktuellen Sollwert: full_charge (Winter-Volladen), zero_export (Nulleinspeisung), battery_full (Akku voll), protect_low_soc (Akku-Schutz), ac_charge (AC-Laden), ac_heat (AC-Heizen), calib_charge / calib_discharge (Kalibrierung laden/entladen), meter_stale (Z&auml;hler veraltet), manual (Manuell), charge_focus (Laden_Fokus)</li>
+<li>reason: Grund f&uuml;r den aktuellen Sollwert: full_charge (Winter-Volladen), zero_export (Nulleinspeisung), battery_full (Akku voll), protect_low_soc (Akku-Schutz), ac_charge (AC-Laden), ac_test (AC-Test), grid_charge (Netzladen), ac_heat (AC-Heizen), calib_charge / calib_discharge (Kalibrierung laden/entladen), meter_stale (Z&auml;hler veraltet), manual (Manuell), charge_focus (Laden_Fokus)</li>
 <li>lastEvent: zuletzt gemeldetes Ereignis</li>
 <li>alarm_offline / alarm_meter / alarm_fault / alarm_warn: 1 solange der jeweilige Alarm aktiv ist (alarm_warn: is_error oder faultLevel unter faultMinLevel, z. B. K&auml;lteschutz)</li>
 <li>kwhPv, kwhPv1-kwhPv4, kwhCharge, kwhDischarge, kwhOut, kwhAcIn: aufsummierte Energie in kWh (monoton steigend, f&uuml;r Tageswerte in DbLog/Grafana)</li>
@@ -1289,7 +1477,7 @@ Beispiel: <code>define Zendure_Regler ZendureCtl MQTT2_Zendure MQTT2_ShellyPro3E
 <a id="ZendureCtl-attr-calibIdleSec"></a>
 <li>calibIdleSec &lt;Sekunden&gt;<br>So lange muss der Akku voll sein und nicht mehr laden, bevor das Entladen freigegeben wird. Default 300.</li>
 <a id="ZendureCtl-attr-fullChargeMonths"></a>
-<li>fullChargeMonths &lt;Monate&gt;<br>Winter-Volladen: In diesen Monaten (mit Komma getrennt, Default 11,12,1,2; leer = aus) wird der Akku aus dem Netz auf 100 % geladen, wenn die letzten 100 % l&auml;nger als fullChargeDays her sind. Start zur Stunde fullChargeHour mit Input-Limit fullChargeW (Output 0). Ende, wenn der Akku voll ist und nicht mehr l&auml;dt (calibIdleW/calibIdleSec), wenn eine Kalibrierung des Ger&auml;ts beginnt, nach fullChargeMaxH Stunden oder nach 15 Minuten ohne Netzbezug (Ger&auml;t nimmt kein AC-Laden an). H&ouml;chstens ein Versuch pro Tag. Start und Ende werden gemeldet.</li>
+<li>fullChargeMonths &lt;Monate&gt;<br>Winter-Volladen: In diesen Monaten (mit Komma getrennt, Default 11,12,1,2; leer = aus) wird der Akku aus dem Netz auf 100 % geladen, wenn die letzten 100 % l&auml;nger als fullChargeDays her sind. Start zur Stunde fullChargeHour mit Input-Limit fullChargeW (Output 0). Ende, wenn die Firmware &quot;voll&quot; meldet (socLimit 1) oder der Akku voll ist und nicht mehr l&auml;dt (calibIdleW/calibIdleSec), wenn eine Kalibrierung des Ger&auml;ts beginnt, nach fullChargeMaxH Stunden oder nach 15 Minuten ohne Netzbezug (Ger&auml;t nimmt kein AC-Laden an). H&ouml;chstens ein Versuch pro Tag. Start und Ende werden gemeldet.</li>
 <a id="ZendureCtl-attr-fullChargeDays"></a>
 <li>fullChargeDays &lt;Tage&gt;<br>Mindestabstand zu den letzten 100 % in Tagen. Default 14.</li>
 <a id="ZendureCtl-attr-fullChargeHour"></a>
@@ -1298,6 +1486,10 @@ Beispiel: <code>define Zendure_Regler ZendureCtl MQTT2_Zendure MQTT2_ShellyPro3E
 <li>fullChargeW &lt;Watt&gt;<br>Input-Limit f&uuml;r das Volladen. Default 800.</li>
 <a id="ZendureCtl-attr-fullChargeMaxH"></a>
 <li>fullChargeMaxH &lt;Stunden&gt;<br>H&ouml;chstdauer, danach wird abgebrochen. Default 8.</li>
+<a id="ZendureCtl-attr-gridChargeSoc"></a>
+<li>gridChargeSoc &lt;Prozent&gt;<br>Standard-Ziel-SoC f&uuml;r set gridCharge, wenn kein Ziel angegeben wird. Default 100.</li>
+<a id="ZendureCtl-attr-gridChargeMaxH"></a>
+<li>gridChargeMaxH &lt;Stunden&gt;<br>H&ouml;chstdauer f&uuml;r set gridCharge, danach wird abgebrochen (Sicherheit, falls es nie ausgeschaltet wird). 0 = unbegrenzt. Default 8.</li>
 <a id="ZendureCtl-attr-watchCalibH"></a>
 <li>watchCalibH / watchHeatH / watchLowSocH &lt;Stunden&gt;<br>W&auml;chter: meldet einen Alarm (Readings alarm_watch_calib / alarm_watch_heat / alarm_watch_lowSoc), wenn die SoC-Kalibrierung, die Akku-Heizung oder ein SoC unter der Reserve (Akku-Schutz) l&auml;nger dauert. Er meldet nur und greift nicht ein. 0 = aus. Default 48 / 24 / 24 Stunden.</li>
 <a id="ZendureCtl-attr-calibAcW"></a>
@@ -1310,6 +1502,8 @@ Beispiel: <code>define Zendure_Regler ZendureCtl MQTT2_Zendure MQTT2_ShellyPro3E
 <li>acHeatPvW &lt;Watt&gt;<br>Unter dieser PV-Leistung startet das AC-Heizen, ab acHeatPvW + 50 W endet es wieder. Default 50.</li>
 <a id="ZendureCtl-attr-minSocWinterMonths"></a>
 <li>minSocWinterMonths &lt;Monate&gt; / minSocWinter / minSocSummer &lt;Prozent&gt;<br>minSoc des Ger&auml;ts je nach Jahreszeit. In den Monaten aus minSocWinterMonths (mit Komma getrennt, z. B. 11,12,1,2; leer = aus, Default) wird der minSoc des Zendure auf minSocWinter gesetzt (Default 50), in allen anderen Monaten auf minSocSummer (Default 10). Gesendet wird mit dem set-Befehl cmdMinSoc (Default minSoc) des MQTT2_DEVICE, nur bei control on und nicht w&auml;hrend einer Kalibrierung. &Auml;nderungen werden gemeldet (Event mode). Der erlaubte Bereich h&auml;ngt von der setList des MQTT2_DEVICE ab. Wird minSoc in der App oder von HEMS ge&auml;ndert, stellt das Modul ihn wieder auf den Saisonwert zur&uuml;ck.</li>
+<a id="ZendureCtl-attr-acResendSec"></a>
+<li>acResendSec &lt;Sekunden&gt;<br>Mit httpHost wird das Umschalten auf Laden aus dem Netz und zur&uuml;ck als EIN gemeinsamer HTTP-Befehl gesendet (smartMode, acMode, outputLimit, inputLimit). Aus einzelnen Befehlen &uuml;bernimmt der Zendure den Moduswechsel nicht. Folgt das Ger&auml;t nicht, wird der Befehl nach dieser Zeit wiederholt. Default 60.</li>
 <a id="ZendureCtl-attr-protectHyst"></a>
 <li>protectHyst &lt;Prozent&gt;<br>Der Akku-Schutz endet so viele Prozentpunkte &uuml;ber reserveSoc bzw. minSoc. Default 3. Kleinere Werte beenden den Schutz fr&uuml;her, z. B. 1, wenn der Zendure selbst bis minSoc nachl&auml;dt.</li>
 <a id="ZendureCtl-attr-socFullOn"></a>
