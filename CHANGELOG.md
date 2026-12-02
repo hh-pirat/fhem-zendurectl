@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.9 – 2026-12-02
+- `set gridCharge <Watt> [Ziel-SoC] | off`: Laden aus dem Netz bis Ziel-SoC, mit Höchstdauer (`gridChargeSoc`, `gridChargeMaxH`), Reading `gridCharge`
+- `acState` zeigt auch `test`, `gridcharge`, `fullcharge`, `heat`; Commandref (DE/EN) ergänzt
+
 ## 1.7 – 2026-12-01
 - minSoc je nach Jahreszeit (`minSocWinterMonths`, `minSocWinter`, `minSocSummer`)
 - `protectHyst`: Abstand für das Ende des Akkuschutzes einstellbar
