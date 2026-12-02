@@ -14,6 +14,7 @@ Nulleinspeisung über einen **Shelly Pro 3EM**, dazu Wintermodus, Akkuschutz, He
 - **Winter-Volladen:** in den gewählten Monaten nachts per AC auf 100 %, wenn die letzten 100 % länger als X Tage her sind – verhindert Zwangskalibrierungen
 - **minSoc je Jahreszeit:** automatisch z. B. 50 % im Winter, 10 % im Sommer
 - **AC-Heizen:** meldet der Hub `heatState` = heating und es gibt keine PV, wird kurz auf AC Input Mode geschaltet
+- **Netzladen von Hand:** `set Zendure_Regler gridCharge 800 80` lädt mit 800 W aus dem Netz bis 80 %, endet automatisch (Ziel-SoC, Höchstdauer `gridChargeMaxH`) oder mit `gridCharge off`; `acTest` prüft das AC-Laden 2 Minuten lang
 - **Kalibrierung** (`socStatus`) wird erkannt, das Modul hält sich dann raus
 - **Wächter:** Meldung, wenn Kalibrierung, Heizen oder niedriger SoC zu lange dauern
 - **Meldungen** per Telegram o. Ä. (Fehler/Warnungen, Heizen, Modus, Akku voll/Schutz)
@@ -120,7 +121,7 @@ Die Schutzfunktionen des Geräts (BMS, Kälteschutz) bleiben unabhängig von die
 
 ## English summary
 
-FHEM module for local control of the **Zendure SolarFlow 2400 Pro** (no HEMS): zero feed-in based on a Shelly Pro 3EM with damping and fast response to load steps, manual and charge-focus modes, battery protection, winter full-charge scheduling, seasonal minSoc, AC heating when the hub reports heating without PV, calibration detection, watchdogs, notifications and kWh counters.
+FHEM module for local control of the **Zendure SolarFlow 2400 Pro** (no HEMS): zero feed-in based on a Shelly Pro 3EM with damping and fast response to load steps, manual and charge-focus modes, battery protection, winter full-charge scheduling, seasonal minSoc, AC heating when the hub reports heating without PV, calibration detection, watchdogs, notifications and kWh counters. Manual grid charging with `set <name> gridCharge <W> [SoC]` (ends automatically at the target SoC or after `gridChargeMaxH`).
 Install via `update add …/controls_zendurectl.txt` or copy `FHEM/98_ZendureCtl.pm`. Full attribute reference: `help ZendureCtl`.
 
 ## Lizenz
