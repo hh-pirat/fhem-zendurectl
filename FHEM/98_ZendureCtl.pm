@@ -1,5 +1,5 @@
 ##############################################
-# $Id: 98_ZendureCtl.pm 1.9 2026-12-02 $
+# $Id: 98_ZendureCtl.pm 1.10 2026-12-03 $
 #
 # FHEM-Modul: Regelung fuer Zendure SolarFlow 2400 Pro (lokales MQTT)
 #
@@ -51,7 +51,7 @@ sub ZendureCtl_Initialize {
       "disable:0,1 interval targetGridW gain gainFast gainFastW settleSec followW valueStaleSec hystW maxOutW maxInW maxInterval "
     . "reserveSoc socFullOn socFullOff meterStaleSec offlineSec staleSafeW protectCharge:0,1 protectHyst acResendSec minSocWinterMonths minSocWinter minSocSummer cmdMinSoc calibPause:0,1 calibTopSoc calibIdleW calibIdleSec watchCalibH watchHeatH watchLowSocH fullChargeMonths fullChargeDays fullChargeHour fullChargeW fullChargeMaxH acHeat:0,1 acHeatW acHeatPvW calibAcW "
     . "acStartW acStopW acDelay acBufferW acModeCharge acModeDischarge gridChargeSoc gridChargeMaxH "
-    . "cmdOut cmdIn cmdAcMode initCmds httpHost httpInterval faultMinLevel notifyCmd notifyLimitInterval "
+    . "cmdOut cmdIn cmdAcMode initCmds httpHost httpInterval faultMinLevel warnMinLevel notifyCmd notifyLimitInterval "
     . "notifyEvents:multiple-strict,alarm,mode,control,ac,protect,full,heat,limit "
     . join(" ", map { "rd$_" } sort keys %ZendureCtl_RD) . " "
     . $readingFnAttributes;
@@ -95,7 +95,7 @@ sub ZendureCtl_Undef {
 sub ZendureCtl_Attr {
   my ($cmd, $name, $attrName, $val) = @_;
   if ($cmd eq 'set' && $attrName =~
-      /^(interval|targetGridW|gain|gainFast|gainFastW|settleSec|followW|valueStaleSec|hystW|maxOutW|maxInW|maxInterval|reserveSoc|socFullOn|socFullOff|meterStaleSec|offlineSec|staleSafeW|acStartW|acStopW|acDelay|acBufferW|notifyLimitInterval|httpInterval|faultMinLevel|acHeatW|acHeatPvW|calibAcW|calibTopSoc|calibIdleW|calibIdleSec|protectHyst|acResendSec|minSocWinter|minSocSummer|watchCalibH|watchHeatH|watchLowSocH|fullChargeDays|fullChargeHour|fullChargeW|fullChargeMaxH|gridChargeSoc|gridChargeMaxH)$/) {
+      /^(interval|targetGridW|gain|gainFast|gainFastW|settleSec|followW|valueStaleSec|hystW|maxOutW|maxInW|maxInterval|reserveSoc|socFullOn|socFullOff|meterStaleSec|offlineSec|staleSafeW|acStartW|acStopW|acDelay|acBufferW|notifyLimitInterval|httpInterval|faultMinLevel|warnMinLevel|acHeatW|acHeatPvW|calibAcW|calibTopSoc|calibIdleW|calibIdleSec|protectHyst|acResendSec|minSocWinter|minSocSummer|watchCalibH|watchHeatH|watchLowSocH|fullChargeDays|fullChargeHour|fullChargeW|fullChargeMaxH|gridChargeSoc|gridChargeMaxH)$/) {
     return "$attrName: Wert muss eine Zahl sein" if $val !~ /^-?\d+(\.\d+)?$/;
   }
   if ($cmd eq 'set' && $attrName eq 'minSocWinterMonths') {
@@ -521,7 +521,7 @@ sub ZendureCtl_HttpReport {
       if defined $old && $old != $hs;
   }
   my $bad  = ($fl >= AttrVal($name, 'faultMinLevel', 2)) ? 1 : 0;
-  my $warn = (!$bad && ($ie || $fl > 0)) ? 1 : 0;
+  my $warn = (!$bad && ($ie || $fl >= AttrVal($name, 'warnMinLevel', 2))) ? 1 : 0;
   ZendureCtl_Alarm($hash, 'fault', $bad,
     "Zendure meldet Fehler (faultLevel $fl, is_error $ie$tt)");
   ZendureCtl_Alarm($hash, 'warn', $warn,
@@ -1224,7 +1224,7 @@ Example: <code>define Zendure_Regler ZendureCtl MQTT2_Zendure MQTT2_ShellyPro3EM
 <li>fullCharge: 1 while the winter full charge runs; lastFull: when the SoC last reached 100 %</li>
 <li>reason: why the setpoint has its current value: full_charge, zero_export, battery_full, protect_low_soc, ac_charge, ac_test, grid_charge, ac_heat, calib_charge, calib_discharge, meter_stale, manual, charge_focus</li>
 <li>lastEvent: last reported event</li>
-<li>alarm_offline / alarm_meter / alarm_fault / alarm_warn: 1 while the respective alarm is active (alarm_warn: is_error or faultLevel below faultMinLevel, e.g. low temperature protection)</li>
+<li>alarm_offline / alarm_meter / alarm_fault / alarm_warn: 1 while the respective alarm is active (alarm_warn: is_error, or faultLevel from warnMinLevel up to below faultMinLevel, e.g. low temperature protection)</li>
 <li>kwhPv, kwhPv1-kwhPv4, kwhCharge, kwhDischarge, kwhOut, kwhAcIn: accumulated energy in kWh (monotonic)</li>
 <li>dev_*, httpState: additional values from the HTTP interface (raw device values)</li>
 <li>dev_packNTempC / dev_packNSoc: battery pack temperature in &deg;C and SoC, if the report contains packData</li>
@@ -1338,7 +1338,9 @@ Example: <code>define Zendure_Regler ZendureCtl MQTT2_Zendure MQTT2_ShellyPro3EM
 <a id="ZendureCtl-attr-httpInterval"></a>
 <li>httpInterval &lt;Sekunden&gt;<br>Seconds between HTTP polls. Minimum 10, default 60.</li>
 <a id="ZendureCtl-attr-faultMinLevel"></a>
-<li>faultMinLevel &lt;level&gt;<br>faultLevel (HTTP) from which a fault alarm (alarm_fault) is raised. Below that, is_error=1 or faultLevel &gt; 0 only raises a warning (alarm_warn). Default 2.</li>
+<li>faultMinLevel &lt;level&gt;<br>faultLevel (HTTP) from which a fault alarm (alarm_fault) is raised. Below that, is_error=1 or a faultLevel of at least warnMinLevel only raises a warning (alarm_warn). Default 2.</li>
+<a id="ZendureCtl-attr-warnMinLevel"></a>
+<li>warnMinLevel &lt;level&gt;<br>faultLevel (HTTP) from which a warning (alarm_warn) is raised, if it is below faultMinLevel. is_error=1 always raises a warning. Default 2: level 1, which the SF 2400 Pro reports every evening around dusk until the next morning, is ignored. 1 = warn on every faultLevel above 0 (behaviour up to version 1.9).</li>
 <a id="ZendureCtl-attr-rdOut"></a>
 <li>rdOut &lt;reading&gt;<br>Reading name for: output to home in W. Default outputHomePower.</li>
 <a id="ZendureCtl-attr-rdPv"></a>
@@ -1433,7 +1435,7 @@ Beispiel: <code>define Zendure_Regler ZendureCtl MQTT2_Zendure MQTT2_ShellyPro3E
 <li>fullCharge: 1 w&auml;hrend das Winter-Volladen l&auml;uft; lastFull: wann der SoC zuletzt 100 % erreicht hat</li>
 <li>reason: Grund f&uuml;r den aktuellen Sollwert: full_charge (Winter-Volladen), zero_export (Nulleinspeisung), battery_full (Akku voll), protect_low_soc (Akku-Schutz), ac_charge (AC-Laden), ac_test (AC-Test), grid_charge (Netzladen), ac_heat (AC-Heizen), calib_charge / calib_discharge (Kalibrierung laden/entladen), meter_stale (Z&auml;hler veraltet), manual (Manuell), charge_focus (Laden_Fokus)</li>
 <li>lastEvent: zuletzt gemeldetes Ereignis</li>
-<li>alarm_offline / alarm_meter / alarm_fault / alarm_warn: 1 solange der jeweilige Alarm aktiv ist (alarm_warn: is_error oder faultLevel unter faultMinLevel, z. B. K&auml;lteschutz)</li>
+<li>alarm_offline / alarm_meter / alarm_fault / alarm_warn: 1 solange der jeweilige Alarm aktiv ist (alarm_warn: is_error, oder faultLevel ab warnMinLevel und unter faultMinLevel, z. B. K&auml;lteschutz)</li>
 <li>kwhPv, kwhPv1-kwhPv4, kwhCharge, kwhDischarge, kwhOut, kwhAcIn: aufsummierte Energie in kWh (monoton steigend, f&uuml;r Tageswerte in DbLog/Grafana)</li>
 <li>dev_*, httpState: zus&auml;tzliche Werte aus der HTTP-Schnittstelle (faultLevel, isError, rssi, gridState, acStatus, dcStatus, pvStatus, socLimit, fanMode, fanSpeed, batVoltV, gridReverse, gridOffMode, offGridState, acCouplingState, dryNodeState, phaseSwitch ...), Rohwerte des Ger&auml;ts</li>
 <li>dev_packNTempC / dev_packNSoc: Temperatur in &deg;C und SoC je Akku-Pack, falls der Report packData enth&auml;lt</li>
@@ -1547,7 +1549,9 @@ Beispiel: <code>define Zendure_Regler ZendureCtl MQTT2_Zendure MQTT2_ShellyPro3E
 <a id="ZendureCtl-attr-httpInterval"></a>
 <li>httpInterval &lt;Sekunden&gt;<br>Abstand der HTTP-Abfragen. Minimum 10, Default 60.</li>
 <a id="ZendureCtl-attr-faultMinLevel"></a>
-<li>faultMinLevel &lt;Stufe&gt;<br>Ab dieser faultLevel-Stufe (HTTP) wird ein Fehler-Alarm (alarm_fault) gemeldet. Darunter l&ouml;sen is_error=1 oder faultLevel &gt; 0 nur eine Warnung (alarm_warn) aus, z. B. beim K&auml;lteschutz (Fehlercode 227). Default 2.</li>
+<li>faultMinLevel &lt;Stufe&gt;<br>Ab dieser faultLevel-Stufe (HTTP) wird ein Fehler-Alarm (alarm_fault) gemeldet. Darunter l&ouml;sen is_error=1 oder ein faultLevel ab warnMinLevel nur eine Warnung (alarm_warn) aus, z. B. beim K&auml;lteschutz (Fehlercode 227). Default 2.</li>
+<a id="ZendureCtl-attr-warnMinLevel"></a>
+<li>warnMinLevel &lt;Stufe&gt;<br>Ab dieser faultLevel-Stufe (HTTP) wird eine Warnung (alarm_warn) gemeldet, sofern sie unter faultMinLevel liegt. is_error=1 meldet immer eine Warnung. Default 2: Stufe 1, die der SF 2400 Pro jeden Abend ab der D&auml;mmerung bis zum n&auml;chsten Morgen meldet, wird ignoriert. 1 = Warnung bei jedem faultLevel &uuml;ber 0 (Verhalten bis Version 1.9).</li>
 <a id="ZendureCtl-attr-rdOut"></a>
 <li>rdOut &lt;reading&gt;<br>Name des Readings f&uuml;r: Abgabe ans Haus in W. Default outputHomePower.</li>
 <a id="ZendureCtl-attr-rdPv"></a>
